@@ -144,6 +144,9 @@ async function main() {
       // Interactive local session that only ever talks to localhost — don't block on
       // interactive approval prompts for each Bash/curl call.
       permissionMode: "bypassPermissions",
+      // Emit `stream_event` messages (raw text/tool-use deltas) as the model generates them,
+      // instead of only a single fully-assembled `assistant` message per turn.
+      includePartialMessages: true,
     },
   });
 
@@ -169,13 +172,42 @@ async function main() {
     end();
   });
 
+  // Tracks each streamed content block's type by index (content_block_delta events reference
+  // a block only by index, not type) so a text block can be told apart from a tool_use block
+  // when its deltas arrive.
+  const blockTypeByIndex = new Map<number, string>();
+
   for await (const message of session) {
-    if (message.type === "assistant") {
-      for (const block of message.message.content as any[]) {
-        if (block.type === "text") console.log(`\n${block.text}`);
-        else if (block.type === "tool_use") console.log(`[tool_use] ${block.name}`);
+    if (message.type === "stream_event") {
+      const event = message.event as any;
+      switch (event.type) {
+        case "content_block_start": {
+          const block = event.content_block;
+          blockTypeByIndex.set(event.index, block.type);
+          if (block.type === "text") {
+            process.stdout.write("\n");
+          } else if (block.type === "tool_use") {
+            process.stdout.write(`\n[tool_use] ${block.name}\n`);
+          }
+          break;
+        }
+        case "content_block_delta": {
+          const delta = event.delta;
+          if (delta.type === "text_delta" && blockTypeByIndex.get(event.index) === "text") {
+            process.stdout.write(delta.text);
+          }
+          break;
+        }
+        case "content_block_stop": {
+          if (blockTypeByIndex.get(event.index) === "text") process.stdout.write("\n");
+          blockTypeByIndex.delete(event.index);
+          break;
+        }
+        default:
+          break;
       }
     } else if (message.type === "result") {
+      process.stdout.write("\n");
       rl.prompt();
     }
   }

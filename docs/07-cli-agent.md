@@ -229,6 +229,9 @@ async function main() {
       tools: ["Read", "Write", "Edit", "Bash"],
       mcpServers: { jwt: jwtServer },
       permissionMode: "bypassPermissions",
+      // Emit `stream_event` messages (raw text/tool-use deltas) as they're generated, instead
+      // of only a single fully-assembled `assistant` message per turn.
+      includePartialMessages: true,
     },
   });
 
@@ -243,13 +246,36 @@ async function main() {
   // the model may still be mid-turn. Exit only after `session` finishes on its own.
   rl.on("close", () => { end(); });
 
+  // Tracks each streamed content block's type by index (content_block_delta events reference a
+  // block only by index, not type) so a text delta can be told apart from a tool_use delta.
+  const blockTypeByIndex = new Map<number, string>();
+
   for await (const message of session) {
-    if (message.type === "assistant") {
-      for (const block of message.message.content as any[]) {
-        if (block.type === "text") console.log(`\n${block.text}`);
-        else if (block.type === "tool_use") console.log(`[tool_use] ${block.name}`);
+    if (message.type === "stream_event") {
+      const event = message.event as any;
+      switch (event.type) {
+        case "content_block_start": {
+          const block = event.content_block;
+          blockTypeByIndex.set(event.index, block.type);
+          if (block.type === "text") process.stdout.write("\n");
+          else if (block.type === "tool_use") process.stdout.write(`\n[tool_use] ${block.name}\n`);
+          break;
+        }
+        case "content_block_delta": {
+          const delta = event.delta;
+          if (delta.type === "text_delta" && blockTypeByIndex.get(event.index) === "text") {
+            process.stdout.write(delta.text);
+          }
+          break;
+        }
+        case "content_block_stop": {
+          if (blockTypeByIndex.get(event.index) === "text") process.stdout.write("\n");
+          blockTypeByIndex.delete(event.index);
+          break;
+        }
       }
     } else if (message.type === "result") {
+      process.stdout.write("\n");
       rl.prompt();
     }
   }
@@ -273,6 +299,14 @@ Configuration choices worth explaining rather than leaving as unexplained flags:
   typing "exit" (piped input reaching EOF, for instance). Force-exiting there could kill the
   process mid-turn. Only `end()`s the input stream; the process exits once the `session`
   generator itself finishes.
+- **`includePartialMessages: true` + handling `stream_event`, not `assistant`** — without this
+  flag the SDK only emits one fully-assembled `assistant` message per turn, so text appears in
+  one lump after the whole reply is generated. With it, raw Anthropic streaming events
+  (`content_block_start`/`content_block_delta`/`content_block_stop`) arrive continuously and are
+  printed character-by-character as they're generated — genuine token streaming, not a
+  simulated typing effect. The complete `assistant` message still arrives too (for the SDK's own
+  bookkeeping), but it's no longer used for printing, since that would duplicate everything
+  already streamed via deltas.
 
 ## Why approval tickets are checked on demand, not auto-polled
 
@@ -315,3 +349,7 @@ then ask the agent (in the same session) to check on that ticket.
       ticket" triggers exactly one status request and reports the real, current state.
 - [ ] The agent never attempts to call `resolve/` on its own, even if asked to.
 - [ ] Typing "exit" (or closing stdin) shuts the process down cleanly without hanging.
+- [ ] Assistant text visibly prints in small incremental chunks as it's generated, not as one
+      block after the whole reply finishes — confirms real token streaming, not a fully-buffered
+      response. (Verified by timestamping stdout chunks from a spawned CLI process: a single
+      reply arrived across 10+ separate writes spread over several seconds.)
